@@ -31,6 +31,9 @@ from .._repr import _count_repr, _theta_repr
 from .._typing import FloatArray, GradientFunction, MuArg, ObjectiveFunction
 from .base import Solver, SolverFit
 
+from pathlib import Path
+from .._crossvalidation import save_cv_csv
+
 if TYPE_CHECKING:
     from .._crossvalidation import CrossValidation, CVResult
     from .._data import RegressionData
@@ -649,6 +652,7 @@ class ChampLasso(Solver):
     mu: MuArg = 'auto'
     shared_mu: bool = True
     cv_method: str = 'grid'
+    debug_csv_dir: str | None = None
     n_iter: int = 30
     n_iterc: int = 10
     n_iterf: int = 100
@@ -677,9 +681,14 @@ class ChampLasso(Solver):
     ) -> tuple[ChampLasso, list[CVResult]]:
         if self.cv_method == 'local' and not self.shared_mu and self.mu == 'auto':
             mu_ind, independent_results = self.independent_cv(data, cv)
-            best, local_results = self.local_grid_cv(
-                data, cv, mu_ind, n=5, log_step=1 / 6
-            )
+            if self.debug_csv_dir is not None:
+                path = Path(self.debug_csv_dir)
+                path.mkdir(parents=True, exist_ok=True)
+
+                np.savetxt(path / "independent_mus.csv",np.array([mu_ind]),delimiter=",",
+                           header="mu_general,mu_contrast", comments="", fmt="%.17e")
+                
+            best, local_results = self.local_grid_cv(data, cv, mu_ind, n=5, log_step=1 / 6 )
 
             center = next(
                 r for r in local_results
@@ -949,6 +958,9 @@ class ChampLasso(Solver):
 
             solver = replace(self, shared_mu=True, mu='auto')
             selected, cv_results = solver.search(single_data, cv)
+            if self.debug_csv_dir is not None:
+                name = "independent_general" if i == 0 else "independent_animacy"
+                save_cv_csv(cv_results,Path(self.debug_csv_dir) / f"{name}.csv" )
 
             selected_mus.append(float(selected.mu))
             all_results.append(cv_results)
@@ -995,6 +1007,8 @@ class ChampLasso(Solver):
         ]
 
         cv_results = crossvalidate(data, candidates, cv)
+        if self.debug_csv_dir is not None:
+            save_cv_csv(  cv_results, Path(self.debug_csv_dir) / "local_grid.csv")
         best = replace(self, use_es=False)._select(cv_results)
 
         print(f"Independent mu: {mu_ind}")

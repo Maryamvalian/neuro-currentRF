@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 
 _worker_context: tuple[RegressionData, list[tuple[RegressionData, RegressionData]]] | None = None
 
-
 @dataclass(frozen=True)
 class CrossValidation:
     """Configuration for selecting among solver candidates.
@@ -124,7 +123,7 @@ class CVResult:
 
     solver: Solver
     scores: dict[str, float]
-
+    fold_scores: tuple[dict[str, float], ...] = ()
 
 def _score_candidate(
         data: RegressionData,
@@ -148,7 +147,7 @@ def _score_candidate(
 
     scores = {key: sum(fold[key] for fold in fold_scores) / len(fold_scores) for key in fold_scores[0]}
     estimation_stability = compute_es_metric(models, data)
-    return CVResult(solver, merge_scores(scores, {'estimation_stability': estimation_stability}))
+    return CVResult(solver, merge_scores(scores, {'estimation_stability': estimation_stability}),tuple(fold_scores))
 
 
 def crossvalidate(
@@ -285,3 +284,53 @@ class TimeSeriesSplit:
             if not len(train_index):
                 raise ValueError(f"{len(X)} samples are not enough for {self.p} cross-validation folds with a {self.d}-sample gap; use fewer folds, a shorter TRF, or more data")
             yield train_index, test_index
+def save_cv_csv(cv_results, path):
+    import csv
+    from pathlib import Path
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+
+    for result in cv_results:
+        mu = result.solver.mu
+
+        if isinstance(mu, (tuple, list)):
+            mu_g, mu_c = mu
+        else:
+            mu_g, mu_c = mu, None
+
+        row = {
+            "mu_general": mu_g,
+            "mu_contrast": mu_c,
+        }
+
+        for i, scores in enumerate(result.fold_scores, 1):
+            row[f"fold_{i}"] = scores["cross_fit"]
+
+        row["mean_cross_fit"] = result.scores["cross_fit"]
+        rows.append(row)
+
+    rows.sort(key=lambda row: (
+        row["mu_general"],
+        row["mu_contrast"] if row["mu_contrast"] is not None else 0,
+    ))
+
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "mu_general",
+                "mu_contrast",
+                *[f"fold_{i}" for i in range(1, max(
+                    (len(r.fold_scores) for r in cv_results),
+                    default=0,
+                ) + 1)],
+                "mean_cross_fit",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"Saved CV scores to {path}")
