@@ -7,9 +7,12 @@ configuration; :class:`_ChampLassoState` is private mutable state for one run.
 from __future__ import annotations
 
 import copy
+import csv
 import logging
+import os
 import time
 import weakref
+from pathlib import Path
 from dataclasses import dataclass, field, replace
 from math import log10, sqrt
 from multiprocessing import current_process
@@ -654,6 +657,7 @@ class ChampLasso(Solver):
     tol: float = 1e-5
     use_es: bool = False
     store: Sequence[str] = ('objective', 'relative_change')
+    cv_csv: str | None = None
 
     def __post_init__(self) -> None:
         # a bare string would be iterated character by character
@@ -678,13 +682,125 @@ class ChampLasso(Solver):
         candidates = self.candidates(data.forward, data)
         if _is_number(self.mu) or (not self.shared_mu and not isinstance(self.mu, str)):
             return candidates[0], []
+        if not self.shared_mu and self.mu == 'auto':
+            return self._adaptive_search(data, cv, candidates)
         cv_results = crossvalidate(data, candidates, cv)
-        # Extend before selecting, so that the estimation-stability criterion is
-        # applied to the complete cross-fit search range
         extension = self._extend_grid(cv_results)
         if extension:
             cv_results.extend(crossvalidate(data, extension, cv))
         return self._select(cv_results), cv_results
+
+
+    def _adaptive_search(
+            self,
+            data: RegressionData,
+            cv: CrossValidation,
+            candidates: tuple[ChampLasso, ...],
+    ) -> tuple[ChampLasso, list[CVResult]]:
+        """Bracket the joint CV minimum, then refine the log-mu grid twice.
+
+        The search is bounded by an evaluation budget. Failure to bracket the
+        minimum is reported explicitly rather than treated as convergence.
+        """
+        logger = logging.getLogger(__name__)
+        max_candidates = 300
+        max_expansions = 12
+        n_refinements = 2
+
+        def key(mu):
+            return tuple(round(log10(value), 12) for value in mu)
+
+        results = {}
+        all_results = []
+
+        def save_cv():
+            if self.cv_csv is None:
+                return
+            path = Path(self.cv_csv)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(path.suffix + '.tmp')
+            with temporary.open('w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(('mu_general', 'mu_animacy', 'cross_fit'))
+                for result in all_results:
+                    mu_general, mu_animacy = result.solver.mu
+                    writer.writerow((mu_general, mu_animacy, result.scores['cross_fit']))
+            os.replace(temporary, path)
+
+        def evaluate(grid_1, grid_2):
+            missing = []
+            for x in grid_1:
+                for y in grid_2:
+                    mu = (float(10 ** x), float(10 ** y))
+                    if key(mu) not in results:
+                        missing.append(replace(self, mu=mu))
+            if len(results) + len(missing) > max_candidates:
+                return False
+            if missing:
+                new_results = crossvalidate(data, tuple(missing), cv)
+                for result in new_results:
+                    results[key(result.solver.mu)] = result
+                all_results.extend(new_results)
+                save_cv()
+            return True
+
+        def winner(grid_1, grid_2):
+            current = [results[(round(float(x), 12), round(float(y), 12))]
+                       for x in grid_1 for y in grid_2]
+            best = min(current, key=lambda r: r.scores['cross_fit'])
+            x, y = key(best.solver.mu)
+            left = x == round(float(grid_1[0]), 12)
+            right = x == round(float(grid_1[-1]), 12)
+            bottom = y == round(float(grid_2[0]), 12)
+            top = y == round(float(grid_2[-1]), 12)
+            return best, left, right, bottom, top
+
+        grid_1 = np.array(sorted({log10(s.mu[0]) for s in candidates}))
+        grid_2 = np.array(sorted({log10(s.mu[1]) for s in candidates}))
+        step_1 = float(grid_1[1] - grid_1[0])
+        step_2 = float(grid_2[1] - grid_2[0])
+
+        for stage in range(n_refinements + 1):
+            bracketed = False
+            for attempt in range(max_expansions + 1):
+                if not evaluate(grid_1, grid_2):
+                    logger.warning('Adaptive mu search: evaluation budget exhausted; minimum not confirmed.')
+                    return self._select(all_results), all_results
+
+                best, left, right, bottom, top = winner(grid_1, grid_2)
+                print(f'Adaptive stage={stage} expansion={attempt} '
+                      f'evaluations={len(all_results)} best_mu={best.solver.mu} '
+                      f'cross_fit={best.scores["cross_fit"]:.9f} '
+                      f'border={(left, right, bottom, top)}')
+                if not any((left, right, bottom, top)):
+                    bracketed = True
+                    break
+
+                if left:
+                    grid_1 = np.r_[grid_1[0] - step_1 * np.arange(3, 0, -1), grid_1]
+                elif right:
+                    grid_1 = np.r_[grid_1, grid_1[-1] + step_1 * np.arange(1, 4)]
+                if bottom:
+                    grid_2 = np.r_[grid_2[0] - step_2 * np.arange(3, 0, -1), grid_2]
+                elif top:
+                    grid_2 = np.r_[grid_2, grid_2[-1] + step_2 * np.arange(1, 4)]
+
+            if not bracketed:
+                logger.warning('Adaptive mu search: max expansions reached; minimum not confirmed.')
+                return self._select(all_results), all_results
+
+            if stage == n_refinements:
+                return self._select(all_results), all_results
+
+            # Retain the winning point and halve the logarithmic spacing.
+            # A seven-point grid on each axis spans three steps on each side.
+            log_best_1, log_best_2 = key(best.solver.mu)
+            step_1 /= 2
+            step_2 /= 2
+            grid_1 = log_best_1 + step_1 * np.arange(-3, 4)
+            grid_2 = log_best_2 + step_2 * np.arange(-3, 4)
+
+        raise RuntimeError('Unreachable adaptive grid state')
 
     def _select(self, cv_results: Sequence[CVResult]) -> ChampLasso:
         """Select ``mu`` by cross-fit, optionally refined by estimation stability."""
@@ -900,8 +1016,8 @@ class ChampLasso(Solver):
         hi_1 = log10(np.percentile(gradient_1, 99.0))
         hi_2 = log10(np.percentile(gradient_2, 99.0))
 
-        mus_1 = np.logspace(hi_1 - 2, hi_1, 7)
-        mus_2 = np.logspace(hi_2 - 2, hi_2, 7)
+        mus_1 = np.logspace(hi_1 - 4, hi_1, 7)
+        mus_2 = np.logspace(hi_2 - 4, hi_2, 7)
 
         candidates = tuple(
             replace(self, mu=(float(mu_1), float(mu_2)))
