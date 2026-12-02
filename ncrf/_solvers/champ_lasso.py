@@ -685,10 +685,10 @@ class ChampLasso(Solver):
                 path = Path(self.debug_csv_dir)
                 path.mkdir(parents=True, exist_ok=True)
 
-                np.savetxt(path / "independent_mus.csv",np.array([mu_ind]),delimiter=",",
+                np.savetxt(path / "independent_mus.csv", np.array([mu_ind]), delimiter=",",
                            header="mu_general,mu_contrast", comments="", fmt="%.17e")
-                
-            best, local_results = self.local_grid_cv(data, cv, mu_ind, n=5, log_step=1 / 6 )
+
+            best, local_results = self.local_grid_cv(data, cv, mu_ind, n=7, log_step=1 / 6 )
 
             center = next(
                 r for r in local_results
@@ -736,6 +736,7 @@ class ChampLasso(Solver):
     def _extend_grid(
             self,
             cv_results: Sequence[CVResult],
+            log_step: float = 1 / 3,
     ) -> tuple[ChampLasso, ...]:
         """Extend the mu grid when the cross-fit winner is on a boundary."""
         if self.shared_mu:
@@ -767,12 +768,12 @@ class ChampLasso(Solver):
                 if selected == 0.0:
                     return []
                 return list(np.logspace(
-                    np.log10(selected) - 1, np.log10(selected), 4
+                    np.log10(selected) - 3 * log_step, np.log10(selected), 4
                 )[:-1])
 
             if selected == values[-1]:
                 return list(np.logspace(
-                    np.log10(selected), np.log10(selected) + 1, 4
+                    np.log10(selected), np.log10(selected) + 3 * log_step, 4
                 )[1:])
 
             return []
@@ -960,7 +961,7 @@ class ChampLasso(Solver):
             selected, cv_results = solver.search(single_data, cv)
             if self.debug_csv_dir is not None:
                 name = "independent_general" if i == 0 else "independent_animacy"
-                save_cv_csv(cv_results,Path(self.debug_csv_dir) / f"{name}.csv" )
+                save_cv_csv(cv_results, Path(self.debug_csv_dir) / f"{name}.csv" )
 
             selected_mus.append(float(selected.mu))
             all_results.append(cv_results)
@@ -988,7 +989,7 @@ class ChampLasso(Solver):
             data: RegressionData,
             cv: CrossValidation,
             mu_ind: tuple[float, float],
-            n: int = 5,
+            n: int = 7,
             log_step: float = 1 / 6,
     ) -> tuple[ChampLasso, list[CVResult]]:
         if self.shared_mu:
@@ -1007,12 +1008,23 @@ class ChampLasso(Solver):
         ]
 
         cv_results = crossvalidate(data, candidates, cv)
+        extension_count = 0
+        while True:
+            extension = self._extend_grid(cv_results, log_step=log_step)
+            if not extension:
+                break
+            extension_count += 1
+            print(f"\nExtension {extension_count}: {len(extension)} new candidates")
+            cv_results.extend(crossvalidate(data, extension, cv))
+
         if self.debug_csv_dir is not None:
             save_cv_csv(  cv_results, Path(self.debug_csv_dir) / "local_grid.csv")
         best = replace(self, use_es=False)._select(cv_results)
 
         print(f"Independent mu: {mu_ind}")
-        print(f"Local grid: {n}x{n}")
+        print(f"Initial local grid: {n}x{n}")
+        print(f"Number of extensions: {extension_count}")
+        print(f"Total candidates: {len(cv_results)}")
         print(f"Selected mu: {best.mu}")
         print(f"Selected cross_fit: {min(r.scores['cross_fit'] for r in cv_results):.8f}")
 
