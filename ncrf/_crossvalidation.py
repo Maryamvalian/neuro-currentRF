@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 _worker_context: tuple[RegressionData, list[tuple[RegressionData, RegressionData]]] | None = None
 
+
 @dataclass(frozen=True)
 class CrossValidation:
     """Configuration for selecting among solver candidates.
@@ -125,6 +126,7 @@ class CVResult:
     scores: dict[str, float]
     fold_scores: tuple[dict[str, float], ...] = ()
 
+
 def _score_candidate(
         data: RegressionData,
         folds: Sequence[tuple[RegressionData, RegressionData]],
@@ -147,7 +149,7 @@ def _score_candidate(
 
     scores = {key: sum(fold[key] for fold in fold_scores) / len(fold_scores) for key in fold_scores[0]}
     estimation_stability = compute_es_metric(models, data)
-    return CVResult(solver, merge_scores(scores, {'estimation_stability': estimation_stability}),tuple(fold_scores))
+    return CVResult(solver, merge_scores(scores, {'estimation_stability': estimation_stability}), tuple(fold_scores))
 
 
 def crossvalidate(
@@ -284,6 +286,8 @@ class TimeSeriesSplit:
             if not len(train_index):
                 raise ValueError(f"{len(X)} samples are not enough for {self.p} cross-validation folds with a {self.d}-sample gap; use fewer folds, a shorter TRF, or more data")
             yield train_index, test_index
+
+
 def save_cv_csv(cv_results, path):
     import csv
     from pathlib import Path
