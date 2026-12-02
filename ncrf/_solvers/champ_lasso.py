@@ -690,7 +690,6 @@ class ChampLasso(Solver):
             cv_results.extend(crossvalidate(data, extension, cv))
         return self._select(cv_results), cv_results
 
-
     def _adaptive_search(
             self,
             data: RegressionData,
